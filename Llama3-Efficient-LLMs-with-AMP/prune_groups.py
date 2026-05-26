@@ -47,49 +47,17 @@ def select_indices(importance_array, num_to_select, criterion):
 
 def aggregate_kv_group_importances(head_importances, num_kv_heads, num_queries_per_kv):
     """
-    Aggregates per-Q-head importance scores into per-KV-group importance scores.
+    Aggregates per-Q-head importance scores into per-KV-group scores using the mean.
 
-    WHY THIS EXISTS — THE GQA CONSISTENCY PROBLEM:
-    ================================================
-    In Grouped Query Attention (GQA), Q heads are partitioned into groups, and each
-    group shares a single K and V head. For Llama 3.1 8B: 32 Q heads / 8 KV heads =
-    4 Q heads per KV group.
+    In GQA, each KV head is shared by multiple Q heads. The original approach pruned
+    Q heads individually and derived KV heads after the fact, but this led to different
+    layers ending up with different numbers of KV heads. Since HuggingFace config only
+    stores one global num_key_value_heads, this made the model impossible to reload.
 
-    The original approach measured importance per Q-head and then derived which KV heads
-    to drop AFTER the fact: a KV head was only dropped if ALL of its Q heads were pruned.
-    This caused a critical bug — the number of KV heads remaining varied per layer,
-    because each layer prunes a different SET of Q heads based on its importance scores.
-    Layer 0 might prune Q heads {0,1,2,3} (wiping out KV group 0 → 7 KV heads remain),
-    while layer 2 might prune Q heads {0,1,2,3,4,5,6,7} (wiping out KV groups 0 and 1
-    → 6 KV heads remain). This inconsistency makes the model impossible to reload, since
-    HuggingFace config stores num_key_value_heads as a single global value for all layers.
+    By aggregating to KV-group level first, we can prune the same number of groups
+    in every layer, keeping num_kv_heads consistent across the model.
 
-    THE FIX — OPTION B (KV-GROUP LEVEL PRUNING):
-    =============================================
-    Instead of pruning Q heads individually and deriving KV heads as a side effect, we
-    flip the order:
-      1. Aggregate Q head importance scores up to the KV group level (this function).
-      2. Decide globally how many KV groups to drop — the SAME number for every layer.
-      3. For each layer, drop the N least-important KV groups.
-      4. All Q heads belonging to a dropped KV group are also removed.
-
-    This guarantees all layers end up with identical num_kv_heads, making config.json
-    consistent with every layer's actual weight shapes.
-
-    WHY MEAN AND NOT SUM:
-    =====================
-    We use the mean of the Q head importances within a group rather than the sum.
-    A group with 4 low-importance heads and a group with 4 high-importance heads should
-    be compared fairly regardless of group size (relevant if we ever support models with
-    unequal group sizes). Mean preserves the "average importance per head" semantics.
-
-    Args:
-        head_importances: numpy array of shape [num_heads] — per-Q-head importance scores.
-        num_kv_heads:     number of KV heads (= number of groups).
-        num_queries_per_kv: number of Q heads per KV group.
-
-    Returns:
-        numpy array of shape [num_kv_heads] — one score per KV group.
+    We use mean rather than sum so groups are compared fairly regardless of size.
     """
     group_importances = np.zeros(num_kv_heads)
     for kv_idx in range(num_kv_heads):
@@ -173,10 +141,10 @@ def prune_attention_heads(attn_layer, heads_to_prune, arch):
 
         heads_to_keep = sorted(set(range(num_heads)) - set(heads_to_prune))
 
-        # Indices for q_proj (rows) and o_proj (columns) — one slot per Q head.
+        # Indices for q_proj (rows) and o_proj (columns) - one slot per Q head.
         q_idxs = sorted(i for h in heads_to_keep for i in range(h * head_dim, (h + 1) * head_dim))
 
-        # Indices for k_proj / v_proj — one slot per KV head.
+        # Indices for k_proj / v_proj - one slot per KV head.
         # Keep a KV head whenever at least one of its Q heads is kept.
         kv_heads_to_keep = sorted({h // num_queries_per_kv for h in heads_to_keep})
         kv_idxs = sorted(i for kv in kv_heads_to_keep for i in range(kv * head_dim, (kv + 1) * head_dim))
@@ -246,34 +214,14 @@ def prune_mlp_units(mlp_layer, units_to_prune, arch):
 
 def prune_model(model, tokenizer, final_pruning_ratio, arch, criterion="standard",  max_prompts=50):
     """
-    Prunes the model's attention heads and MLP units using KV-group level pruning (Option B).
+    Prunes attention heads and MLP units at KV-group level.
 
-    PRUNING STRATEGY — WHY KV-GROUP LEVEL:
-    =======================================
-    For GQA models (like Llama 3.1), attention heads are not all independent: K and V
-    matrices are shared across groups of Q heads. Pruning Q heads one-by-one and then
-    deriving which KV heads to drop as a side effect leads to a different number of KV
-    heads surviving in different layers (because each layer prunes a different SET of Q
-    heads based on importance). The HuggingFace config only holds one global
-    num_key_value_heads, so any per-layer variation makes the saved model unloadable.
+    For GQA models, Q heads share K/V heads in groups. Pruning at the Q-head level
+    leads to inconsistent KV head counts across layers, which breaks HuggingFace
+    config (single global num_key_value_heads). Instead we aggregate importance
+    scores to KV-group level and prune the same number of groups per layer.
 
-    The solution is to make the pruning decision at the KV GROUP level:
-      1. Aggregate per-Q-head importances into per-KV-group importances (mean of group).
-      2. Globally decide how many KV groups to drop (same count for every layer).
-      3. Per layer, drop the N least-important KV groups — where N is globally fixed.
-      4. Drop all Q heads that belong to the pruned KV groups.
-    This guarantees consistent num_kv_heads across all layers after pruning.
-
-    For non-GQA models (num_kv_heads == num_heads, e.g. Llama 2), num_queries_per_kv=1
-    so each Q head IS its own KV group and the behaviour is identical to the old approach.
-
-    Steps:
-      1. Calculate total parameters in attention and MLP layers.
-      2. Compute the per-layer pruning ratio.
-      3. Derive global KV group pruning count (same for every layer).
-      4. Use AMP to measure per-Q-head and per-neuron importance scores.
-      5. For each layer: aggregate importances to group level, select least-important
-         groups, derive Q heads to remove, prune attention and MLP.
+    For non-GQA models (num_queries_per_kv=1), this is equivalent to per-head pruning.
     """
     # Calculate total parameters in attention and MLP layers.
     total_attention_params = 0
@@ -287,23 +235,16 @@ def prune_model(model, tokenizer, final_pruning_ratio, arch, criterion="standard
     # Compute the ratio for pruning attention + MLP relative to their combined size.
     pruning_ratio = (actual_total_params * final_pruning_ratio) / total_params
 
-    # --- Global KV-group pruning setup (arch-specific) ---
-    # We compute num_kv_groups_to_prune ONCE and reuse it for every layer.
-    # This is the key to ensuring that the same number of KV groups is dropped in all layers,
-    # guaranteeing that every layer ends up with the same num_kv_heads after pruning.
+    # Compute global KV-group pruning count (same for every layer)
     if arch == "llama":
-        num_heads = model.config.num_attention_heads        # e.g. 32 for Llama 3.1 8B
-        num_kv_heads = model.config.num_key_value_heads     # e.g.  8 for Llama 3.1 8B
-        num_queries_per_kv = num_heads // num_kv_heads      # e.g.  4 for Llama 3.1 8B
-        # How many KV groups to drop? Proportional to the overall pruning ratio, but
-        # operating at the KV-head granularity rather than the Q-head granularity.
-        # For Llama 2 (num_queries_per_kv==1) this equals num_heads * pruning_ratio,
-        # identical to the original per-Q-head calculation.
+        num_heads = model.config.num_attention_heads
+        num_kv_heads = model.config.num_key_value_heads
+        num_queries_per_kv = num_heads // num_kv_heads
+        # KV groups to drop, proportional to pruning ratio
         num_kv_groups_to_prune = round(pruning_ratio * num_kv_heads)
         if num_kv_groups_to_prune >= num_kv_heads:
             num_kv_groups_to_prune = num_kv_heads - 1
-        # Derive the effective Q head count that will be pruned per layer.
-        # This is consistent across ALL layers — same N groups * same group size.
+        # Q heads pruned per layer = same for every layer
         num_prune_heads = num_kv_groups_to_prune * num_queries_per_kv
     else:
         raise ValueError(f"Unsupported architecture for KV-group pruning: {arch}")
@@ -332,23 +273,18 @@ def prune_model(model, tokenizer, final_pruning_ratio, arch, criterion="standard
     # Iterate over each transformer layer.
     for layer_num, layer in enumerate(model.model.layers):
 
-        # --- Attention Heads Pruning (Option B: KV-group level) ---
+        # Attention head pruning at KV-group level
         head_importance_layer = amp_head_importances[layer_num]
 
-        # Step 1: aggregate the 32 per-Q-head scores into 8 per-KV-group scores.
-        # Each group's score = mean importance of the Q heads that share its K/V.
+        # Aggregate per-Q-head scores into per-KV-group scores
         kv_group_importances = aggregate_kv_group_importances(
             head_importance_layer, num_kv_heads, num_queries_per_kv
         )
 
-        # Step 2: select the num_kv_groups_to_prune least-important KV groups.
-        # This is the SAME count for every layer — the core guarantee of Option B.
+        # Select least-important KV groups
         kv_groups_to_prune = select_indices(kv_group_importances, num_kv_groups_to_prune, criterion)
 
-        # Step 3: derive exactly which Q heads to remove.
-        # Every Q head that belongs to a pruned KV group is removed; no others are.
-        # Because we always remove whole groups, kv_heads_to_keep inside
-        # prune_attention_heads will always be consistent with num_kv_groups_to_prune.
+        # Derive which Q heads to remove from the pruned KV groups
         heads_to_prune = sorted(
             q_idx
             for kv in kv_groups_to_prune
@@ -357,9 +293,7 @@ def prune_model(model, tokenizer, final_pruning_ratio, arch, criterion="standard
 
         prune_attention_heads(layer.self_attn, heads_to_prune, arch)
 
-        # --- MLP Units Pruning ---
-        # num_prune_heads is now the same for every layer (derived from global KV-group
-        # decision above), so the MLP budget calculation is also consistent.
+        # MLP pruning
         intermediate_size = get_intermediate_size(layer, arch)
         num_prune_mlp_units = round(
             intermediate_size * ((num_heads / intermediate_size) * (pruning_ratio - (num_prune_heads / num_heads)) + pruning_ratio)
@@ -382,7 +316,7 @@ def prune_groups(args, base_dir, arch, criterion):
     # Load model and tokenizer.
     model = AutoModelForCausalLM.from_pretrained(args.model_path, torch_dtype="auto", trust_remote_code=True)
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
-    tokenizer.pad_token = tokenizer.eos_token  # Set pad token.
+    tokenizer.pad_token = tokenizer.eos_token
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model.to(device)
 
