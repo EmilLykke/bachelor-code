@@ -14,3 +14,6 @@ The **Efficient-LLMs-with-AMP** folder contains the original code with updated p
 This code was used for replicating the original test setup
 
 The **Llama3-Efficient-LLMs-with-AMP** folder contains the extended code which includes the KV level pruning.
+
+## Running the project
+In both subfolders there is documentation on how to run the code, which is a process that has not been changed.
